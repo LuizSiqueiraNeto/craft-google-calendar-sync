@@ -1,6 +1,6 @@
 # Craft ↔ Google Calendar with Apps Script
 
-A personal bridge between Craft tasks and a dedicated Google Calendar. The complete script is in [Code.gs](Code.gs). This public beta version of V45 requires your own configuration and contains no author's Craft connection URL or remote token.
+**V46 beta** synchronizes Craft tasks with a dedicated Google Calendar. The complete script is in [Code.gs](Code.gs). V46 requires a Craft API key and a successful connection check before it enables synchronization. [Upgrading from V45?](#upgrade-from-v45)
 
 > **Beta software:** Start with a test Craft space and calendar. Synchronization can edit tasks and reminders, create or move events, and delete events linked to tasks removed from Craft. Back up important data before using it with your main space and calendar.
 
@@ -41,23 +41,45 @@ Craft distinguishes a scheduled task date from a **timed reminder**. This script
 
 Craft may reject setting a reminder to a time that has already passed. In that case the sync reports the failed task in Apps Script **Executions**; choose a future time in Craft and run it again.
 
+## Upgrade from V45
+
+1. Keep the existing Apps Script project, calendar and event markers. If you customized the calendar name in the old code, record it for the `CALENDAR_NAME` property. Preserve `REMOTE_SYNC_TOKEN` if you use a shortcut.
+2. Pause any scheduled calls or shortcuts during the upgrade. Replace the entire script with [Code.gs](Code.gs) and save it **before** changing the connection properties. A previously deployed web app can still run its old code until you update the deployment.
+3. Follow [the setup steps](#setup) using the existing calendar. Run `testCraftConnection`, verify the space and calendar in the execution log, then run `activateSync`. Existing triggers can resume as soon as activation succeeds. Run `syncCraftWithGoogleCalendar` and inspect **Executions**. Keep your existing trigger if it already watches the right calendar.
+4. For Apple Shortcuts, update the existing deployment under **Deploy → Manage deployments → Edit → New version → Deploy**. Keeping the deployment and `REMOTE_SYNC_TOKEN` preserves the shortcut URL. Verify one call, then resume scheduled calls. Revoke the old Craft connection when it is no longer needed.
+
 ## Setup
 
-### 1. Create a Craft connection
+### 1. Prepare Craft and Google Calendar
 
-In Craft, open **Imagine** and create an API connection with access to the documents and tasks you want to sync. Use a connection covering the whole space because this script calls `/tasks?scope=all`, `/connection`, and `/reminders`. Copy the connection's base URL, such as `https://connect.craft.do/links/YOUR_ID/api/v1`. Treat the full URL as a **credential**: anyone who has it can use that connection's permissions.
+Create a Craft API connection with **API key authentication** and access to the whole space. The script reads connection metadata, blocks, tasks and reminders. It also updates tasks and reminders. Check that the [reminders API](https://connect.craft.do/api-docs/space) is available. Create at least one test task so the connection check can verify task access.
 
-Check the connection page for reminders endpoint availability. Craft documents additional conditions for this experimental resource.
+Create a dedicated calendar in Google Calendar or reuse the calendar already linked to this space. Give it a unique name. V46 stops if the name matches zero or multiple calendars. Check the calendar time zone before you start.
 
-### 2. Create an Apps Script project
+### 2. Configure, test and activate
 
-1. Create a standalone project in [Apps Script](https://script.google.com/).
-2. Replace the entire contents of `Code.gs` in the project with this repository's `Code.gs`. Do not append it to an older copy: duplicate declarations cause syntax errors.
-3. Under **Project Settings → Script Properties**, set `CRAFT_API_BASE` to your Craft connection URL. The calendar name defaults to `Task-Craft` through `DEFAULT_CALENDAR_NAME` near the top of `Code.gs`; you can edit that constant. Alternatively, set the `CALENDAR_NAME` Script Property to your preferred name. The Script Property takes precedence. Use a unique calendar name.
-4. Set the project's time zone and check the calendar's time zone. Save, then run `syncCraftWithGoogleCalendar` manually to grant the requested permissions. If the named calendar does not exist, this first run creates it.
-5. Inspect the dedicated calendar and a test task before enabling automatic runs.
+Create a standalone [Apps Script project](https://script.google.com/) or open your existing one. Replace the contents of `Code.gs` with [this script](Code.gs), save it and set the project time zone. Under **Project Settings → Script Properties**, add the following values.
 
-[Script Properties](https://developers.google.com/apps-script/guides/properties) are project settings. Do not copy their values into the repository, screenshots, or public logs.
+| Property | Value |
+| --- | --- |
+| `CRAFT_API_BASE` | The HTTPS base URL of your Craft connection, for example `https://connect.craft.do/links/YOUR_ID/api/v1`. Omit query parameters. |
+| `CRAFT_API_KEY` | The key for that same connection. The script sends it as a Bearer token. |
+| `CALENDAR_NAME` | Optional. Defaults to `Task-Craft`. Set this to the exact name of your dedicated calendar if different. |
+
+Keep the URL and key in [Script Properties](https://developers.google.com/apps-script/guides/properties). Only grant project edit access to people you trust with those values. Keep them out of source code, screenshots, logs and shortcut URLs.
+
+1. Run `testCraftConnection` and grant the requested permissions. This read-only check reports the space name, task count, reminder count and calendar. Verify them before continuing. If linked events exist in the search window, at least one must match a visible task. The check does not exercise write access.
+2. Run `activateSync`. It repeats the checks and saves a configuration fingerprint in `CRAFT_V46_ACTIVE`. It does not create triggers or change tasks or events.
+3. Run `syncCraftWithGoogleCalendar`. Inspect the test task, the dedicated calendar and **Executions** before installing a trigger.
+
+Changing the connection URL, API key, space, calendar name or calendar ID invalidates activation. Check the settings and repeat steps 1–3. To pause V46, remove `CRAFT_V46_ACTIVE` from Script Properties. Triggers remain installed, so disable them separately if you want to stop execution attempts.
+
+**Troubleshooting**
+
+- **HTTP 401 or 403** — Verify that the URL and key belong to the same connection and that the connection has the required permissions.
+- **Redirect blocked or HTTP 404** — Check the direct API URL and the resource being requested.
+- **No visible tasks or no matching events** — Check the selected space and the calendar. Avoid clearing event markers to bypass the check.
+- **Incomplete task list** — Sync stops when Craft reports another task page. This protects linked events from deletion based on a partial list.
 
 ### 3. Install the Google Calendar change trigger
 
@@ -69,7 +91,7 @@ The [Google Calendar change trigger](https://developers.google.com/apps-script/g
 
 ### 4. Optional sync URL
 
-Publishing this source code on GitHub does **not** create a web app for each user. To call a personal copy from Apple Shortcuts, deploy that copy as an [Apps Script web app](https://developers.google.com/apps-script/guides/web). The script already contains `doGet(e)`, which accepts a GET request, checks the token, and starts the sync.
+Publishing this source code on GitHub does **not** create a web app for each user. To call a personal copy from Apple Shortcuts, deploy that copy as an [Apps Script web app](https://developers.google.com/apps-script/guides/web). The `doGet(e)` handler checks a separate `REMOTE_SYNC_TOKEN` before starting the sync. Never use your Craft API key as the shortcut token.
 
 1. Complete the setup above and run `syncCraftWithGoogleCalendar` manually at least once to grant permissions. Then run `prepareRemoteAccess` once in the editor. It creates `REMOTE_SYNC_TOKEN` in **Project Settings → Script Properties**. Copy that value privately; the deployment ID is **not** the token.
 2. Select **Deploy → New deployment**. Choose **Web app** as the deployment type, **Execute as: Me**, and **Who has access: Anyone** for a request that does not rely on a signed-in Google session. Authorize and deploy. This publishes the current saved code as a versioned web app.
@@ -94,9 +116,9 @@ The Calendar trigger uses saved code, while the `/exec` URL uses a published ver
 4. Move the one-off task to another future day in Craft while keeping its time. Run the sync and check that the same Calendar event and the Craft reminder both moved to that day. Run it again to confirm there is no duplicate.
 5. Change the Craft tag to `#min30`, run the sync, and check the calendar event duration.
 6. After installing the calendar trigger, move the test event once more and inspect **Executions** in Apps Script. The trigger may take some time to run; confirm the final state in Craft.
-7. For all-day events created by earlier versions, run V45 once to record their reference date before testing a calendar move.
+7. For all-day events created by earlier versions, run V46 once to record their reference date before testing a calendar move.
 
-## Before making the repository public
+## Sharing and maintenance
 
 - Publish only this credential-free copy. Do **not** include older script versions, Git history containing them, real Craft connection URLs, remote tokens, `/exec?token=...` URLs, personal IDs, or screenshots with private data.
 - If the Craft connection URL or remote token is exposed, revoke or recreate the connection and replace the token in Script Properties and automations.

@@ -1,16 +1,16 @@
 /**
- * TWO-WAY SYNC: CRAFT ⇄ GOOGLE CALENDAR (V45 BETA)
- * Public example: configure your Craft connection in Script Properties.
- * Released under the MIT License. See LICENSE for the full disclaimer.
+ * TWO-WAY SYNC: CRAFT ⇄ GOOGLE CALENDAR (V46 BETA)
+ * Set CRAFT_API_BASE and CRAFT_API_KEY in Script Properties.
+ * Run testCraftConnection(), then activateSync(). See README.md and LICENSE.
  */
 
-// The Craft connection URL is a credential. Never put it in source code.
-const CRAFT_API_BASE = (PropertiesService.getScriptProperties()
-  .getProperty('CRAFT_API_BASE') || '').replace(/\/$/, '');
-// Set your default calendar name here, or override it with the CALENDAR_NAME
-// Script Property. This is a name, not the calendar's technical ID.
+const CRAFT_PROPS_ = PropertiesService.getScriptProperties();
+const CRAFT_API_BASE = (CRAFT_PROPS_.getProperty('CRAFT_API_BASE') || '')
+  .trim().replace(/\/+$/, '');
+const CRAFT_API_KEY_ = (CRAFT_PROPS_.getProperty('CRAFT_API_KEY') || '')
+  .trim().replace(/^Bearer +/i, '');
 const DEFAULT_CALENDAR_NAME = 'Task-Craft';
-const CALENDAR_NAME = PropertiesService.getScriptProperties()
+const CALENDAR_NAME = CRAFT_PROPS_
   .getProperty('CALENDAR_NAME') || DEFAULT_CALENDAR_NAME;
 const DEFAULT_DURATION_MIN = 15;
 const ALLOWED_DURATIONS = [15, 30, 45, 60];
@@ -24,12 +24,7 @@ function syncCraftWithGoogleCalendar() {
 
 // Run once after configuring CALENDAR_NAME. Re-running does not add a duplicate.
 function installCalendarChangeTrigger() {
-  const calendars = CalendarApp.getCalendarsByName(CALENDAR_NAME);
-  if (calendars.length !== 1) {
-    throw new Error('Expected exactly one calendar named "' + CALENDAR_NAME +
-      '"; found ' + calendars.length + '. Set CALENDAR_NAME to a unique name.');
-  }
-  const calendarId = calendars[0].getId();
+  const calendarId = syncCalendar_().getId();
   const exists = ScriptApp.getProjectTriggers().some(trigger =>
     trigger.getHandlerFunction() === 'syncCraftWithGoogleCalendar' &&
     trigger.getEventType() === ScriptApp.EventType.ON_EVENT_UPDATED &&
@@ -89,7 +84,14 @@ function runSyncWithLock_(remote) {
       const last = Number(props.getProperty('LAST_REMOTE_SYNC_MS') || 0);
       if (Date.now() - last < REMOTE_MIN_INTERVAL_MS) return 'RECENT; skipped';
     }
-    const pendingReminders = syncCraftWithGoogleCalendarCore_();
+    const active = props.getProperty('CRAFT_V46_ACTIVE');
+    if (!active) throw new Error('Sync paused. Run testCraftConnection and activateSync.');
+    const connection = craftConnection_();
+    const calendar = syncCalendar_();
+    if (active !== craftConfigId_(connection, calendar)) {
+      throw new Error('Configuration changed. Verify the space and calendar before reactivating sync.');
+    }
+    const pendingReminders = syncCraftWithGoogleCalendarCore_(connection, calendar);
     if (remote) props.setProperty('LAST_REMOTE_SYNC_MS', String(Date.now()));
     return pendingReminders
       ? 'PENDING: ' + pendingReminders + ' Craft reminder(s)'
@@ -99,12 +101,8 @@ function runSyncWithLock_(remote) {
   }
 }
 
-function syncCraftWithGoogleCalendarCore_() {
-  if (!CRAFT_API_BASE || !/^https:\/\/connect\.craft\.do\//.test(CRAFT_API_BASE)) {
-    throw new Error('Set CRAFT_API_BASE in Script Properties.');
-  }
-  const connInfo = craftRequest('GET', '/connection');
-  const spaceId = (connInfo && connInfo.space && connInfo.space.id) ? connInfo.space.id : '';
+function syncCraftWithGoogleCalendarCore_(connInfo, cal) {
+  const spaceId = connInfo.space.id;
   const craftAppLinkTemplate = connInfo && connInfo.urlTemplates &&
     connInfo.urlTemplates.app;
 
@@ -129,14 +127,11 @@ function syncCraftWithGoogleCalendarCore_() {
       if (rem.blockId) reminderMap[rem.blockId] = rem;
     });
   } catch (error) {
+    if (error.craftFatal) throw error;
     remindersAvailable = false;
     Logger.log('Reminders unavailable: ' + error.message);
   }
 
-  let cal = CalendarApp.getCalendarsByName(CALENDAR_NAME)[0];
-  if (!cal) {
-    cal = CalendarApp.createCalendar(CALENDAR_NAME);
-  }
   const timeZone = cal.getTimeZone();
 
   const now = new Date();
@@ -655,6 +650,7 @@ function syncCraftWithGoogleCalendarCore_() {
       }
     }
     } catch (error) {
+      if (error.craftFatal) throw error;
       Logger.log('Task failed ' + task.id + ': ' + error.message);
       failures.push(task.id + ': ' + error.message);
     }
@@ -1046,27 +1042,120 @@ function describeRecurringReminder_(description, result, expectedTime) {
   return upsertMarker(updated, 'REMINDER_SYNC_PENDING', 'true');
 }
 
+function validateCraftConfig_() {
+  if (!/^https:\/\/(?:connect|api)\.craft\.do\/(?:[\w~-]+\/)*api\/v1$/.test(CRAFT_API_BASE)) {
+    throw new Error('Set CRAFT_API_BASE to the Craft HTTPS endpoint ending in /api/v1 without query parameters.');
+  }
+  if (!CRAFT_API_KEY_ || /[^!-~]/.test(CRAFT_API_KEY_) || /^Bearer$/i.test(CRAFT_API_KEY_)) {
+    throw new Error('Set CRAFT_API_KEY to the Craft API key in Script Properties.');
+  }
+}
+
+function syncCalendar_() {
+  const calendars = CalendarApp.getCalendarsByName(CALENDAR_NAME);
+  if (calendars.length !== 1) {
+    throw new Error('Expected exactly one calendar named "' + CALENDAR_NAME +
+      '". Create a dedicated calendar or check CALENDAR_NAME.');
+  }
+  return calendars[0];
+}
+
+function craftConnection_() {
+  const info = craftRequest('GET', '/connection');
+  if (!info || !info.space || !info.space.id) {
+    throw craftError_('No space ID returned. Check the Craft connection and its permissions.');
+  }
+  return info;
+}
+
+// Bind activation to the actual workspace and calendar, even if names are reused.
+function craftConfigId_(connection, calendar) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+    JSON.stringify([CRAFT_API_BASE, CRAFT_API_KEY_, connection.space.id, CALENDAR_NAME, calendar.getId()]),
+    Utilities.Charset.UTF_8);
+  return Utilities.base64EncodeWebSafe(bytes);
+}
+
+// Read-only preflight. No changes to tasks, events, triggers or Script Properties.
+function testCraftConnection() {
+  checkSyncSetup_();
+  return true;
+}
+
+function checkSyncSetup_() {
+  const info = craftConnection_();
+  const cal = syncCalendar_();
+  const tasks = craftRequest('GET', '/tasks?scope=all').items;
+  const logbook = craftRequest('GET', '/tasks?scope=logbook').items;
+  const reminders = listReminders();
+  if (!tasks.length) throw new Error('No visible tasks. Check space access or create a test task.');
+  const span = SYNC_DAYS_AHEAD * 86400000;
+  const now = Date.now();
+  const linked = cal.getEvents(new Date(now - span), new Date(now + span))
+    .map(ev => extractCraftMarkerId_(ev.getDescription() || '', 'CRAFT_BLOCK_ID')).filter(Boolean);
+  const ids = new Set(tasks.concat(logbook).map(task => task.id));
+  if (linked.length && !linked.some(id => ids.has(id))) {
+    throw new Error('No linked events match the visible tasks. Check the space and calendar.');
+  }
+  Logger.log('Read check passed. Space: ' + (info.space.name || '(unnamed)') +
+    '. Tasks: ' + tasks.length + '. Reminders: ' + reminders.length +
+    '. Calendar: ' + CALENDAR_NAME + '.');
+  return craftConfigId_(info, cal);
+}
+
+function activateSync() {
+  const fingerprint = checkSyncSetup_();
+  CRAFT_PROPS_.setProperty('CRAFT_V46_ACTIVE', fingerprint);
+  Logger.log('Sync enabled. Run syncCraftWithGoogleCalendar to sync now.');
+}
+
+function craftError_(message) {
+  const error = new Error(message);
+  error.craftFatal = true;
+  return error;
+}
+
 function craftRequest(method, endpoint, payload) {
-  const url = CRAFT_API_BASE + endpoint;
+  validateCraftConfig_();
+  if (!/^\/(connection|tasks|reminders|blocks)(?:\?|$)/.test(endpoint)) {
+    throw craftError_('Unexpected Craft API path.');
+  }
   const options = {
     method: method,
-    headers: {
-      'Accept': 'application/json',
-      'Content-Type': 'application/json'
-    },
+    headers: { Accept: 'application/json', Authorization: 'Bearer ' + CRAFT_API_KEY_ },
+    contentType: 'application/json',
+    followRedirects: false,
     muteHttpExceptions: true
   };
-
-  if (payload) {
-    options.payload = JSON.stringify(payload);
+  if (payload) options.payload = JSON.stringify(payload);
+  let response;
+  try {
+    response = UrlFetchApp.fetch(CRAFT_API_BASE + endpoint, options);
+  } catch (_) {
+    throw craftError_('Could not reach Craft. Check the connection and retry.');
   }
-
-  const response = UrlFetchApp.fetch(url, options);
   const code = response.getResponseCode();
-  if (code >= 200 && code < 300) {
-    const content = response.getContentText();
-    return content ? JSON.parse(content) : {};
+  const content = response.getContentText();
+  if (code < 200 || code >= 300) {
+    const msg = 'Craft HTTP ' + code + '. ';
+    if (code === 401) throw craftError_(msg + 'Check that CRAFT_API_KEY and CRAFT_API_BASE belong to the same connection.');
+    if (code === 403) throw craftError_(msg + 'Check the Craft connection permissions.');
+    if (code === 404) throw craftError_(msg + 'Check the resource and the Craft connection URL.');
+    if (code >= 300 && code < 400) throw craftError_(msg + 'Redirect blocked. Use the direct API URL.');
+    if (code === 429 || code >= 500) throw craftError_(msg + 'Try again later.');
+    if (/Reminder time must be in the future/i.test(content)) throw new Error('Reminder time must be in the future');
+    throw new Error(msg + 'Craft rejected the request.');
   }
-
-  throw new Error(`API Craft [${method} ${endpoint}] HTTP ${code}: ${response.getContentText().slice(0, 500)}`);
+  let data;
+  try { data = content ? JSON.parse(content) : {}; }
+  catch (_) { throw craftError_('Invalid Craft response. Check CRAFT_API_BASE.'); }
+  if (method === 'GET' && /^\/(tasks|reminders)\?/.test(endpoint) &&
+      (!data || !Array.isArray(data.items) || data.items.some(item => !item || !item.id))) {
+    throw craftError_('Invalid list returned by Craft. Sync stopped.');
+  }
+  if (method === 'GET' && endpoint.startsWith('/tasks?') && data.pagination &&
+      (data.pagination.nextCursor || data.pagination.hasMore)) {
+    throw craftError_('Incomplete task list. Sync stopped.');
+  }
+  return data;
 }
